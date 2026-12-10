@@ -13,7 +13,7 @@
 const STEP_MS = 15 * 60_000;
 const BUY_PCT = 20;
 const SELL_PCT = 100;
-const MA_WINDOW = 4;
+const MA_WINDOW = 128;
 const HOLD = { action: 'hold' } as const;
 
 interface AssetView {
