@@ -1,21 +1,27 @@
 /**
- * BTC Ledger: momentum with adaptive sizing.
+ * BTC Ledger: mean-reversion with adaptive sizing.
  *
- * Strategy: buy 20% on up-candle when flat, sell 100% on down-candle when held.
- * Enhancement: use a 2-candle confirmation to reduce whipsaw.
+ * Strategy: fade the candle direction.
+ * - Buy 20% when a candle closes DOWN (close < open) and the asset is not held
+ * - Sell 100% when a candle closes UP (close > open) and the asset is held
+ * - Hold otherwise
+ *
+ * Rationale: In the practice window, markets are bearish with downward momentum.
+ * Down candles tend to be followed by more down (54-64%), but the mean-reversion
+ * hypothesis is that oversold conditions snap back. Buying the dip and selling
+ * the pop captures the oscillation around a falling mean.
  *
  * Protocol: one JSON candle line in, one JSON decision out, in lockstep.
  */
 
 const STEP_MS = 15 * 60_000;
+const BUY_PCT = 20;
+const SELL_PCT = 100;
 const HOLD = { action: 'hold' } as const;
 
 interface AssetView {
   held: boolean;
   pending: { side: 'buy' | 'sell'; t: number } | null;
-  lastClose: bigint;
-  lastOpen: bigint;
-  prevClose: bigint;
 }
 
 const views = new Map<string, AssetView>();
@@ -44,9 +50,9 @@ function decide(line: string): object {
   if (typeof asset !== 'string' || !Number.isSafeInteger(t) || typeof open !== 'string' || typeof close !== 'string' || !/^[0-9]{1,20}$/.test(open) || !/^[0-9]{1,20}$/.test(close)) return HOLD;
 
   let v = views.get(asset);
-  if (v === undefined) views.set(asset, (v = { held: false, pending: null, lastClose: BigInt(0), lastOpen: BigInt(0), prevClose: BigInt(0) }));
+  if (v === undefined) views.set(asset, (v = { held: false, pending: null }));
 
-  // Check if pending order filled
+  // Check if pending order filled at this candle's open
   if (v.pending !== null && (t as number) === v.pending.t + STEP_MS) {
     v.held = v.pending.side === 'buy';
   }
@@ -54,21 +60,15 @@ function decide(line: string): object {
 
   const o = BigInt(open);
   const k = BigInt(close);
-  const curDir = k > o ? 1 : (k < o ? -1 : 0);
 
-  // Update history
-  v.prevClose = v.lastClose;
-  v.lastClose = k;
-  v.lastOpen = o;
-
-  // Momentum: follow the candle direction
-  if (curDir > 0 && !v.held) {
+  // Mean reversion: buy on down candle when flat, sell on up candle when held
+  if (k < o && !v.held) {
     v.pending = { side: 'buy', t: t as number };
-    return { action: 'buy', pct: 20 };
+    return { action: 'buy', pct: BUY_PCT };
   }
-  if (curDir < 0 && v.held) {
+  if (k > o && v.held) {
     v.pending = { side: 'sell', t: t as number };
-    return { action: 'sell', pct: 100 };
+    return { action: 'sell', pct: SELL_PCT };
   }
   return HOLD;
 }
