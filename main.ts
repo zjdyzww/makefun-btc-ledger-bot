@@ -1,15 +1,11 @@
 /**
- * BTC Ledger: mean-reversion with adaptive sizing.
+ * BTC Ledger: moving-average crossover with position sizing.
  *
- * Strategy: fade the candle direction.
- * - Buy 20% when a candle closes DOWN (close < open) and the asset is not held
- * - Sell 100% when a candle closes UP (close > open) and the asset is held
- * - Hold otherwise
- *
- * Rationale: In the practice window, markets are bearish with downward momentum.
- * Down candles tend to be followed by more down (54-64%), but the mean-reversion
- * hypothesis is that oversold conditions snap back. Buying the dip and selling
- * the pop captures the oscillation around a falling mean.
+ * Strategy:
+ * - Track a 4-candle moving average of the close price per asset
+ * - Buy 20% when close crosses BELOW the MA (oversold) and not held
+ * - Sell 100% when close crosses ABOVE the MA (overbought) and held
+ * - The MA smooths out noise and identifies true mean-reversion opportunities
  *
  * Protocol: one JSON candle line in, one JSON decision out, in lockstep.
  */
@@ -17,11 +13,14 @@
 const STEP_MS = 15 * 60_000;
 const BUY_PCT = 20;
 const SELL_PCT = 100;
+const MA_WINDOW = 4;
 const HOLD = { action: 'hold' } as const;
 
 interface AssetView {
   held: boolean;
   pending: { side: 'buy' | 'sell'; t: number } | null;
+  closes: bigint[];
+  prevBelowMA: boolean;
 }
 
 const views = new Map<string, AssetView>();
@@ -49,27 +48,45 @@ function decide(line: string): object {
   const { asset, t, open, close } = c;
   if (typeof asset !== 'string' || !Number.isSafeInteger(t) || typeof open !== 'string' || typeof close !== 'string' || !/^[0-9]{1,20}$/.test(open) || !/^[0-9]{1,20}$/.test(close)) return HOLD;
 
-  let v = views.get(asset);
-  if (v === undefined) views.set(asset, (v = { held: false, pending: null }));
+  const a = asset as string;
+  let v = views.get(a);
+  if (v === undefined) views.set(a, (v = { held: false, pending: null, closes: [], prevBelowMA: false }));
 
-  // Check if pending order filled at this candle's open
+  // Check if pending order filled
   if (v.pending !== null && (t as number) === v.pending.t + STEP_MS) {
     v.held = v.pending.side === 'buy';
   }
   v.pending = null;
 
-  const o = BigInt(open);
   const k = BigInt(close);
 
-  // Mean reversion: buy on down candle when flat, sell on up candle when held
-  if (k < o && !v.held) {
+  // Update moving average
+  v.closes.push(k);
+  if (v.closes.length > MA_WINDOW) v.closes.shift();
+
+  // Compute MA (need at least 2 candles for a meaningful cross)
+  let belowMA = false;
+  if (v.closes.length >= 2) {
+    let sum = BigInt(0);
+    for (const cl of v.closes) sum += cl;
+    const ma = sum / BigInt(v.closes.length);
+    belowMA = k < ma;
+  }
+
+  // Detect cross: was above MA, now below → buy (oversold)
+  // Was below MA, now above → sell (overbought)
+  if (belowMA && !v.prevBelowMA && !v.held) {
     v.pending = { side: 'buy', t: t as number };
+    v.prevBelowMA = belowMA;
     return { action: 'buy', pct: BUY_PCT };
   }
-  if (k > o && v.held) {
+  if (!belowMA && v.prevBelowMA && v.held) {
     v.pending = { side: 'sell', t: t as number };
+    v.prevBelowMA = belowMA;
     return { action: 'sell', pct: SELL_PCT };
   }
+
+  v.prevBelowMA = belowMA;
   return HOLD;
 }
 
